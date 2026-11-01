@@ -82,42 +82,30 @@ If your speaker was factory reset or lost its Wi-Fi connection, select **Speaker
 
 ## Power, Standby & Polling Behavior
 
-### Hardware Reality
-LG soundbar hardware treats any incoming TCP connection on port `9741` as an active controller session. If Home Assistant polls the soundbar while it is in standby, the incoming connection immediately wakes up the display and hardware (for example, showing `OPTICAL` or `ARC` right after turning off).
+### Audio Endpoint Architecture (No Network Power Switch)
+Like Sonos, Google Cast, and standard DLNA renderers, LG Music Flow speakers and soundbars operate as network audio endpoints. The LG network protocol does not include a command to cut AC power or force hardware standby over the network (the original LG mobile app did not include a power switch for this reason).
 
-**Any active polling will prevent the soundbar from staying in standby.**
+Hardware power is managed through three local mechanisms:
+1. **HDMI-CEC (SIMPLINK)**: Your connected TV automatically turns the soundbar on and off.
+2. **Physical IR remote / hardware power button**: Directly switches the hardware power state.
+3. **Auto-Power timer**: The soundbar automatically powers down into low-power sleep after 15 minutes of silence.
+
+To reflect the true hardware capabilities and avoid state desynchronization, the media player entity does not expose a hardware power toggle. Volume, mute, input source, equalizer presets, and streaming controls remain active and accessible at all times. Calling `media_player.media_stop` (or `media_player.turn_off`) stops active Wi-Fi streaming and releases network resources.
 
 ### Standby & Polling Pause
-To ensure soundbars can turn off and stay asleep, the integration automatically pauses background polling and closes the TCP connection when idle:
-1. **Physical TV Inputs (ARC, Optical, HDMI)**: When active on physical inputs, the soundbar remains `on` with full volume and sound mode controls available in Home Assistant. Turning off the TV allows the soundbar to enter low-power sleep via HDMI-CEC or auto-power without background network traffic waking it.
-2. **Wi-Fi Streaming**: When active playback finishes or `turn_off` is called, polling pauses so the soundbar's hardware auto-power timer can expire undisturbed.
-3. **Turn Off in HA**: Calling `turn_off` stops playback, sends the native standby command, and puts the entity into standby without hijacking or muting your physical TV input.
+LG soundbar hardware treats any incoming TCP connection on port `9741` as an active controller session. If Home Assistant polls the soundbar while it is in standby, the incoming network connection immediately wakes up the display and hardware.
+
+**Any continuous network polling will prevent the soundbar from entering or staying in standby.**
+
+To ensure soundbars can sleep undisturbed with your TV or remote:
+- **Idle / TV Inputs (ARC, Optical, HDMI)**: Home Assistant automatically pauses background network polling and closes the TCP connection.
+- **Active Streaming**: While actively playing media or TTS from Home Assistant, adaptive polling tracks playback position and status. When playback stops, polling pauses and the socket closes so the speaker can sleep.
 
 ### Seamless Waking
-Any action triggered from Home Assistant instantly reconnects, wakes the soundbar, and resumes active polling:
+Any action triggered from Home Assistant instantly reconnects, wakes the soundbar, and updates status:
 - Playing music, radio, or TTS announcements (`play_media`)
-- Adjusting volume or mute
-- Selecting an input source or sound mode
-- Calling `turn_on`
-
-### Always-On Speakers (H3, H4, H5, H7)
-Standalone Music Flow wireless speakers do not have an AC standby mode and are always-on network devices. If you prefer continuous polling at all times on these models, you can uncheck **Pause polling during standby** in the integration options.
-
-### Syncing with TV Power (Optional Automation)
-When you turn on your TV, HDMI CEC automatically powers on the soundbar and routes TV audio locally. If you want Home Assistant to instantly reflect the TV-on state without waiting for a command in HA, you can add this optional automation:
-
-```yaml
-alias: Sync LG Soundbar on TV Power
-description: "Refresh soundbar state when the TV is powered on"
-trigger:
-  - platform: state
-    entity_id: media_player.your_tv
-    to: "on"
-action:
-  - action: homeassistant.update_entity
-    target:
-      entity_id: media_player.lg_soundbar
-```
+- Adjusting volume or toggling mute
+- Selecting an input source or sound mode (equalizer preset)
 
 ---
 

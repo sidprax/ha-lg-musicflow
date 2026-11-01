@@ -127,13 +127,10 @@ from custom_components.lg_musicflow.media_player import LGMusicFlowMediaPlayer
 
 class FakeClient:
     def __init__(self) -> None:
-        self.power_off_called = False
+        self.media_stop_called = False
         self.function_set: int | None = None
         self.sound_mode_set: int | None = None
         self.closed = False
-
-    async def async_power_off(self) -> None:
-        self.power_off_called = True
 
     async def async_set_function(self, fn: int) -> None:
         self.function_set = fn
@@ -142,7 +139,7 @@ class FakeClient:
         self.sound_mode_set = mode
 
     async def async_media_stop(self) -> None:
-        pass
+        self.media_stop_called = True
 
     async def async_close(self) -> None:
         self.closed = True
@@ -177,7 +174,15 @@ class FakeStreamManager:
 
 
 class MediaPlayerStateTests(unittest.IsolatedAsyncioTestCase):
-    """Test media player states and power off actions."""
+    """Test media player states and actions."""
+
+    def test_supported_features_does_not_include_turn_off_or_turn_on(self) -> None:
+        coord = FakeCoordinator()
+        entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
+        player = LGMusicFlowMediaPlayer(coord, entry)
+        features = player.supported_features
+        self.assertEqual(features & MediaPlayerEntityFeature.TURN_OFF, 0)
+        self.assertEqual(features & MediaPlayerEntityFeature.TURN_ON, 0)
 
     def test_state_playing(self) -> None:
         coord = FakeCoordinator({"play": {"playing": STATE_PLAYING}, "func": {"type": 0, "connect": 1}})
@@ -203,27 +208,28 @@ class MediaPlayerStateTests(unittest.IsolatedAsyncioTestCase):
         player = LGMusicFlowMediaPlayer(coord, entry)
         self.assertEqual(player.state, MediaPlayerState.IDLE)
 
-    async def test_async_turn_off_sets_standby_state(self) -> None:
-        coord = FakeCoordinator({"play": {"playing": -1}, "func": {"type": 4, "connect": 1}})
+    def test_state_idle_when_connected_wifi_not_playing(self) -> None:
+        coord = FakeCoordinator({"play": {"playing": -1}, "func": {"type": 0, "connect": 1}})
         entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
         player = LGMusicFlowMediaPlayer(coord, entry)
-        self.assertEqual(player.state, MediaPlayerState.ON)
+        self.assertEqual(player.state, MediaPlayerState.IDLE)
+
+    async def test_async_turn_off_stops_playback_when_playing(self) -> None:
+        coord = FakeCoordinator({"play": {"playing": STATE_PLAYING}, "func": {"type": 0, "connect": 1}})
+        entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
+        player = LGMusicFlowMediaPlayer(coord, entry)
 
         await player.async_turn_off()
-        self.assertEqual(player.state, MediaPlayerState.STANDBY)
-        self.assertTrue(coord.client.power_off_called)
+        self.assertTrue(coord.client.media_stop_called)
         self.assertTrue(coord.refreshed)
 
-    async def test_async_turn_on_resets_standby_state(self) -> None:
+    async def test_async_turn_off_noop_when_not_playing(self) -> None:
         coord = FakeCoordinator({"play": {"playing": -1}, "func": {"type": 4, "connect": 1}})
         entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
         player = LGMusicFlowMediaPlayer(coord, entry)
 
         await player.async_turn_off()
-        self.assertEqual(player.state, MediaPlayerState.STANDBY)
-
-        await player.async_turn_on()
-        self.assertEqual(player.state, MediaPlayerState.ON)
+        self.assertFalse(coord.client.media_stop_called)
         self.assertTrue(coord.refreshed)
 
     async def test_async_turn_on_preserves_physical_input(self) -> None:
@@ -242,25 +248,6 @@ class MediaPlayerStateTests(unittest.IsolatedAsyncioTestCase):
 
         await player.async_turn_on()
         self.assertEqual(coord.client.function_set, 0)
-        self.assertTrue(coord.refreshed)
-
-    def test_state_idle_when_connected_wifi_not_playing(self) -> None:
-        coord = FakeCoordinator({"play": {"playing": -1}, "func": {"type": 0, "connect": 1}})
-        entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
-        player = LGMusicFlowMediaPlayer(coord, entry)
-        self.assertEqual(player.state, MediaPlayerState.IDLE)
-
-    async def test_async_turn_off_does_not_force_wifi_on_power_off_error(self) -> None:
-        coord = FakeCoordinator({"play": {"playing": -1}, "func": {"type": 4, "connect": 1}})
-        entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
-        player = LGMusicFlowMediaPlayer(coord, entry)
-
-        async def failing_power_off():
-            raise LGMusicFlowError("parsing error")
-
-        coord.client.async_power_off = failing_power_off
-        await player.async_turn_off()
-        self.assertIsNone(coord.client.function_set)
         self.assertTrue(coord.refreshed)
 
     async def test_async_select_sound_mode(self) -> None:
