@@ -72,6 +72,7 @@ class LGMusicFlowMediaPlayer(
             DATA_STREAM_MANAGER
         ]
         self._current_stream_id: str | None = None
+        self._current_stream_is_flow = False
 
         info = coordinator.product_info.get("info", {})
         self._mac = info.get("wirelessmac") or info.get("btmac") or entry.data["host"]
@@ -225,12 +226,16 @@ class LGMusicFlowMediaPlayer(
     @property
     def media_duration(self) -> int | None:
         """Duration of current playing media in seconds."""
+        if self._current_stream_is_flow:
+            return None  # LG reports a synthetic queue duration, not track duration.
         dur = self.coordinator.data.get("play", {}).get("duration")
         return int(dur) if dur else None
 
     @property
     def media_position(self) -> int | None:
         """Position of current playing media in seconds."""
+        if self._current_stream_is_flow:
+            return None  # LG reports cumulative queue time, not track position.
         pos = self.coordinator.data.get("play", {}).get("position")
         return int(pos) if pos is not None else None
 
@@ -282,6 +287,7 @@ class LGMusicFlowMediaPlayer(
                 _LOGGER.debug("Unable to stop LG Music Flow playback: %s", err)
         await self._stream_manager.async_release(self._current_stream_id)
         self._current_stream_id = None
+        self._current_stream_is_flow = False
         if self.coordinator.pause_standby:
             self.coordinator.update_interval = None
             await self.coordinator.client.async_close()
@@ -339,6 +345,7 @@ class LGMusicFlowMediaPlayer(
             raise HomeAssistantError(str(err)) from err
 
         self._current_stream_id = prepared.object_id
+        self._current_stream_is_flow = prepared.is_flow
         _LOGGER.info(
             "Streaming prepared object %s to LG Music Flow %s",
             prepared.object_id,
@@ -355,6 +362,7 @@ class LGMusicFlowMediaPlayer(
         except Exception:
             await self._stream_manager.async_release(prepared.object_id)
             self._current_stream_id = None
+            self._current_stream_is_flow = False
             raise
         await self.coordinator.async_request_refresh()
 
