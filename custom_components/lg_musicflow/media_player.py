@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 from homeassistant.components import media_source
 from homeassistant.components.media_player import (
@@ -22,14 +23,18 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import LGMusicFlowError
+from .client import LGMusicFlowError, build_group_info_xml
 from .const import (
+    DATA_MEDIA_PLAYERS,
     DATA_STREAM_MANAGER,
     DOMAIN,
     EQUALIZER_MAP,
     EQUALIZER_REVERSE_MAP,
     FUNCTION_MAP,
     FUNCTION_REVERSE_MAP,
+    SPK_TYPE_MASTER,
+    SPK_TYPE_SLAVE,
+    SPK_TYPE_STANDALONE,
     STATE_BUFFERING,
     STATE_PAUSED,
     STATE_PLAYING,
@@ -97,6 +102,23 @@ class LGMusicFlowMediaPlayer(
                 "Adaptive Sound Control (ASC)",
             ]
 
+    async def async_added_to_hass(self) -> None:
+        """Register entity in domain player lookup for multi-room grouping."""
+        await super().async_added_to_hass()
+        hass = getattr(self, "hass", None) or self.coordinator.hass
+        if self.entity_id:
+            hass.data.setdefault(DOMAIN, {}).setdefault(DATA_MEDIA_PLAYERS, {})[
+                self.entity_id
+            ] = self
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister entity from domain player lookup."""
+        hass = getattr(self, "hass", None) or self.coordinator.hass
+        players = hass.data.get(DOMAIN, {}).get(DATA_MEDIA_PLAYERS, {})
+        if self.entity_id:
+            players.pop(self.entity_id, None)
+        await super().async_will_remove_from_hass()
+
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
@@ -123,6 +145,7 @@ class LGMusicFlowMediaPlayer(
             | MediaPlayerEntityFeature.STOP
             | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
             | MediaPlayerEntityFeature.BROWSE_MEDIA
+            | MediaPlayerEntityFeature.GROUPING
         )
 
     @property
@@ -302,7 +325,7 @@ class LGMusicFlowMediaPlayer(
             or 0
         )
         if duration <= 0:
-            duration = self._music_assistant_duration()
+            duration = self._music_assistant_duration(media_id)
         content_type_hint = str(media_type) if "/" in str(media_type) else None
 
         try:
@@ -335,15 +358,28 @@ class LGMusicFlowMediaPlayer(
             raise
         await self.coordinator.async_request_refresh()
 
-    def _music_assistant_duration(self) -> int:
-        """Return the active Music Assistant wrapper's reported duration."""
+    def _music_assistant_duration(self, media_id: str | None = None) -> int:
+        """Return the active Music Assistant wrapper's or group's reported duration."""
+        media_path = urlsplit(media_id).path if media_id else ""
+        path_segments = {seg for seg in media_path.split("/") if seg}
+        fallback_duration = 0
         for state in self.hass.states.async_all("media_player"):
+            if state.attributes.get("app_id") != "music_assistant":
+                continue
+            duration = int(state.attributes.get("media_duration") or 0)
+            if duration <= 0:
+                continue
+            active_queue = state.attributes.get("active_queue")
+            if active_queue == self.entity_id:
+                return duration
+            if active_queue and active_queue in path_segments:
+                return duration
             if (
-                state.attributes.get("app_id") == "music_assistant"
-                and state.attributes.get("active_queue") == self.entity_id
+                state.attributes.get("friendly_name") == self.name
+                or getattr(state, "name", None) == self.name
             ):
-                return int(state.attributes.get("media_duration") or 0)
-        return 0
+                fallback_duration = duration
+        return fallback_duration
 
     async def async_browse_media(
         self,
@@ -356,3 +392,174 @@ class LGMusicFlowMediaPlayer(
             media_content_id,
             content_filter=lambda item: item.media_content_type.startswith("audio/"),
         )
+
+    def _registered_players(self) -> dict[str, LGMusicFlowMediaPlayer]:
+        """Return all registered LG Music Flow media players in hass.data."""
+        return self.coordinator.hass.data.get(DOMAIN, {}).get(DATA_MEDIA_PLAYERS, {})
+
+    @property
+    def _group_id(self) -> str | None:
+        """Return the speaker's active group ID, or None if ungrouped."""
+        gid = self.coordinator.product_info.get("info", {}).get("groupid")
+        if gid in (None, "", 0, "0"):
+            return None
+        return str(gid)
+
+    @property
+    def _speaker_type(self) -> int:
+        """Return the speaker's grouping role (0=standalone, 1=master, 2=slave)."""
+        return int(
+            self.coordinator.product_info.get("info", {}).get(
+                "spktype", SPK_TYPE_STANDALONE
+            )
+        )
+
+    @property
+    def _bt_mac(self) -> str:
+        """Return the Bluetooth or wireless MAC address used as MUSICFLOW device ID."""
+        info = self.coordinator.product_info.get("info", {})
+        return str(info.get("btmac") or info.get("wirelessmac") or "")
+
+    @property
+    def _speaker_name(self) -> str:
+        """Return the speaker display name for group XML payloads."""
+        info = self.coordinator.product_info.get("info", {})
+        return str(
+            info.get("name") or self._entry.data.get(CONF_NAME, f"LG {self._model}")
+        )
+
+    def _group_peers(self) -> list[LGMusicFlowMediaPlayer]:
+        """Return registered players sharing this speaker's active group."""
+        gid = self._group_id
+        if self._speaker_type not in (SPK_TYPE_MASTER, SPK_TYPE_SLAVE) or not gid:
+            return []
+        return [
+            player
+            for player in self._registered_players().values()
+            if player._group_id == gid
+            and player._speaker_type in (SPK_TYPE_MASTER, SPK_TYPE_SLAVE)
+        ]
+
+    @property
+    def group_members(self) -> list[str] | None:
+        """Return entity IDs of speakers in the current group, master first."""
+        peers = self._group_peers()
+        if peers:
+            ordered = sorted(
+                peers,
+                key=lambda p: (
+                    0 if p._speaker_type == SPK_TYPE_MASTER else 1,
+                    p.entity_id or "",
+                ),
+            )
+            return [p.entity_id for p in ordered if p.entity_id]
+        return [self.entity_id] if self.entity_id else None
+
+    async def _apply_group_topology(
+        self,
+        master: LGMusicFlowMediaPlayer,
+        slaves: list[LGMusicFlowMediaPlayer],
+        *,
+        deleted: list[str] | None = None,
+        group_id: str | None = None,
+    ) -> None:
+        """Send GROUP_SET XML to slaves then master and refresh product info."""
+        grinfo = build_group_info_xml(
+            master.coordinator.client.host,
+            master._speaker_name,
+            master._bt_mac,
+            [(slave.coordinator.client.host, slave._model) for slave in slaves],
+            deleted=deleted,
+            group_id=group_id,
+        )
+        targets = [*slaves, master]
+        try:
+            for player in targets:
+                await player.coordinator.client.async_set_group(grinfo)
+        except LGMusicFlowError as err:
+            raise HomeAssistantError(
+                f"Failed to update LG Music Flow group: {err}"
+            ) from err
+        for player in targets:
+            await player.coordinator.async_refresh_product_info()
+
+    async def async_join_players(self, group_members: list[str]) -> None:
+        """Join other LG Music Flow speakers to this speaker as group master."""
+        registered = self._registered_players()
+        slaves: list[LGMusicFlowMediaPlayer] = []
+        seen_ids: set[str] = set()
+        if self.entity_id:
+            seen_ids.add(self.entity_id)
+
+        for entity_id in group_members:
+            if entity_id == self.entity_id:
+                continue
+            target = registered.get(entity_id)
+            if target is None:
+                raise HomeAssistantError(
+                    f"Unknown LG Music Flow speaker: {entity_id}"
+                )
+            if entity_id not in seen_ids:
+                slaves.append(target)
+                seen_ids.add(entity_id)
+
+        if self._speaker_type == SPK_TYPE_MASTER:
+            for peer in self._group_peers():
+                if peer is not self and peer.entity_id not in seen_ids:
+                    slaves.append(peer)
+                    if peer.entity_id:
+                        seen_ids.add(peer.entity_id)
+
+        if not slaves:
+            raise HomeAssistantError(
+                "At least one other LG Music Flow speaker is required to form a group"
+            )
+
+        await self._apply_group_topology(self, slaves)
+
+    async def async_unjoin_player(self) -> None:
+        """Unjoin this speaker from its multi-speaker group."""
+        peers = self._group_peers()
+        master = next(
+            (p for p in peers if p._speaker_type == SPK_TYPE_MASTER), None
+        )
+        slaves = [p for p in peers if p._speaker_type == SPK_TYPE_SLAVE]
+
+        if (
+            self._speaker_type == SPK_TYPE_SLAVE
+            and master is not None
+            and len(slaves) >= 2
+        ):
+            remaining = [p for p in slaves if p is not self]
+            try:
+                await self._apply_group_topology(
+                    master,
+                    remaining,
+                    deleted=[self.coordinator.client.host],
+                    group_id=master._group_id,
+                )
+                await self.coordinator.client.async_destroy_group()
+            except LGMusicFlowError as err:
+                raise HomeAssistantError(
+                    f"Failed to leave LG Music Flow group: {err}"
+                ) from err
+            await self.coordinator.async_refresh_product_info()
+            return
+
+        targets = (
+            sorted(
+                peers,
+                key=lambda p: 0 if p._speaker_type == SPK_TYPE_SLAVE else 1,
+            )
+            if peers
+            else [self]
+        )
+        try:
+            for player in targets:
+                await player.coordinator.client.async_destroy_group()
+        except LGMusicFlowError as err:
+            raise HomeAssistantError(
+                f"Failed to dissolve LG Music Flow group: {err}"
+            ) from err
+        for player in targets:
+            await player.coordinator.async_refresh_product_info()

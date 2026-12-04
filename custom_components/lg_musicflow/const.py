@@ -3,6 +3,12 @@
 DOMAIN = "lg_musicflow"
 DEFAULT_PORT = 9741
 DATA_STREAM_MANAGER = "_stream_manager"
+DATA_MEDIA_PLAYERS = "_media_players"
+
+# Speaker grouping roles (reported by PRODUCT_INFO info.spktype)
+SPK_TYPE_STANDALONE = 0
+SPK_TYPE_MASTER = 1
+SPK_TYPE_SLAVE = 2
 
 # Options and configuration
 CONF_SCAN_INTERVAL = "scan_interval"

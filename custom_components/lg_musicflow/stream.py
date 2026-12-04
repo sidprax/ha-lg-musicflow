@@ -30,6 +30,7 @@ MAX_STREAM_BYTES = 256 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 180
 REQUEST_HEADER_LIMIT = 32 * 1024
 MP3_BYTES_PER_SECOND = 320_000 // 8
+DEFAULT_MA_STREAM_DURATION_SECONDS = 30 * 60
 ID3V1_TAG_BYTES = 128
 _MEDIA_PATH = re.compile(r"^/audio-item-([0-9a-f-]{36})-(\d+)$", re.IGNORECASE)
 
@@ -119,6 +120,12 @@ class LGMusicFlowStreamManager:
     ) -> PreparedStream:
         """Prepare an upstream object for finite range serving."""
         upstream_url = finite_stream_url(upstream_url)
+        _LOGGER.info(
+            "Preparing LG Music Flow stream: url=%s content_type_hint=%s duration=%s",
+            upstream_url,
+            content_type_hint,
+            duration,
+        )
         parsed = urlsplit(upstream_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise LGMusicFlowStreamError("Media URL must be HTTP or HTTPS")
@@ -126,15 +133,17 @@ class LGMusicFlowStreamManager:
             await self._async_cleanup_expired()
             await self._async_release_for_host(allowed_host)
             is_music_assistant_mp3 = (
-                duration > 0
-                and "/single/" in parsed.path
+                ("/single/" in parsed.path or "/ugp/" in parsed.path)
                 and parsed.path.casefold().endswith(".mp3")
             )
             if is_music_assistant_mp3:
+                effective_duration = (
+                    duration if duration > 0 else DEFAULT_MA_STREAM_DURATION_SECONDS
+                )
                 return await self._async_register_stream(
                     allowed_host=allowed_host,
                     content_type="audio/mpeg",
-                    size=duration * MP3_BYTES_PER_SECOND,
+                    size=effective_duration * MP3_BYTES_PER_SECOND,
                     upstream_url=upstream_url,
                 )
             path: Path | None = None

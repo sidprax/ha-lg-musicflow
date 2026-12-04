@@ -7,6 +7,7 @@ import logging
 import struct
 from collections import deque
 from typing import Any
+from xml.sax.saxutils import escape
 
 from .const import (
     DEFAULT_PORT,
@@ -222,6 +223,16 @@ class LGMusicFlowClient:
         """Set woofer level (-15 to +6 or as reported by wooferoffset/woofermax)."""
         await self.async_send_command("WOOFER_LEVEL_SET", {"wooferlevel": level})
 
+    async def async_set_group(self, grinfo: str, *, is_all_wired: bool = False) -> None:
+        """Apply multi-speaker group topology via GROUP_SET."""
+        await self.async_send_command(
+            "GROUP_SET", {"grinfo": grinfo, "isAllWired": is_all_wired}
+        )
+
+    async def async_destroy_group(self) -> None:
+        """Dissolve multi-speaker group membership via GROUP_DESTROY."""
+        await self.async_send_command("GROUP_DESTROY")
+
     async def async_play_media(
         self,
         url: str,
@@ -350,3 +361,43 @@ class LGMusicFlowClient:
                 "auth": auth_type,
             },
         )
+
+
+def build_group_info_xml(
+    master_ip: str,
+    master_name: str,
+    master_btmac: str,
+    slaves: list[tuple[str, str]],
+    *,
+    deleted: list[str] | None = None,
+    group_id: str | None = None,
+    color: int = 1,
+) -> str:
+    """Build the <envelope> XML payload expected by GROUP_SET."""
+    gid = group_id or master_ip.split(".")[-1]
+    slave_items = "".join(
+        f'<item id="{idx}">'
+        f"<ipAddr>{escape(ip)}</ipAddr>"
+        f"<model>{escape(model)}</model>"
+        f"</item>"
+        for idx, (ip, model) in enumerate(slaves, start=1)
+    )
+    slave_xml = f"<slave><num>{len(slaves)}</num>{slave_items}</slave>"
+
+    deleted_list = deleted or []
+    del_items = "".join(
+        f'<item id="{idx}"><ipAddr>{escape(ip)}</ipAddr></item>'
+        for idx, ip in enumerate(deleted_list, start=1)
+    )
+    del_xml = f"<del><num>{len(deleted_list)}</num>{del_items}</del>"
+
+    return (
+        "<envelope><grnum>1</grnum><gr id=\"1\">"
+        f"<groupid>{escape(str(gid))}</groupid>"
+        f"<grcol>{color}</grcol>"
+        f"<master><ipAddr>{escape(master_ip)}</ipAddr>"
+        f"<name>{escape(master_name)}</name>"
+        f"<device_id>MUSICFLOW/{escape(master_btmac)}</device_id></master>"
+        f"{slave_xml}{del_xml}"
+        "</gr></envelope>"
+    )

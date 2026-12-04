@@ -171,6 +171,44 @@ class StreamServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared.content_type, "audio/mpeg")
         self.assertEqual(prepared.size, 400_000)
 
+    async def test_music_assistant_flow_with_zero_duration_uses_fallback_size(self) -> None:
+        prepared = await self.manager.async_prepare(
+            "http://127.0.0.1:8097/flow/session/ugp_tjjfpyas/item/player.mp3",
+            allowed_host="127.0.0.1",
+            duration=0,
+        )
+
+        self.assertIsNone(prepared.path)
+        self.assertEqual(
+            prepared.upstream_url,
+            "http://127.0.0.1:8097/single/session/ugp_tjjfpyas/item/player.mp3",
+        )
+        self.assertEqual(prepared.content_type, "audio/mpeg")
+        self.assertEqual(
+            prepared.size,
+            stream_module.DEFAULT_MA_STREAM_DURATION_SECONDS
+            * stream_module.MP3_BYTES_PER_SECOND,
+        )
+
+    async def test_music_assistant_ugp_registers_as_finite_mp3(self) -> None:
+        prepared = await self.manager.async_prepare(
+            "http://127.0.0.1:8097/ugp/ugp_tjjfpyas.mp3?player_id=media_player.darkbar",
+            allowed_host="127.0.0.1",
+            duration=0,
+        )
+
+        self.assertIsNone(prepared.path)
+        self.assertEqual(
+            prepared.upstream_url,
+            "http://127.0.0.1:8097/ugp/ugp_tjjfpyas.mp3?player_id=media_player.darkbar",
+        )
+        self.assertEqual(prepared.content_type, "audio/mpeg")
+        self.assertEqual(
+            prepared.size,
+            stream_module.DEFAULT_MA_STREAM_DURATION_SECONDS
+            * stream_module.MP3_BYTES_PER_SECOND,
+        )
+
     async def test_upstream_range_discards_prefix_and_limits_output(self) -> None:
         class FakeContent:
             async def iter_chunked(self, chunk_size):

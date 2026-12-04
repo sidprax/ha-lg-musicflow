@@ -91,3 +91,13 @@ class LGMusicFlowCoordinator(DataUpdateCoordinator):
                 self.update_interval = None
                 await self.client.async_close()
             raise UpdateFailed(f"Error fetching data from speaker: {err}") from err
+
+    async def async_refresh_product_info(self) -> dict[str, Any]:
+        """Refresh product_info (including group topology) and notify listeners."""
+        self.product_info = await self.client.async_get_product_info()
+        play_state = (self.data or {}).get("play", {}).get("playing", -1)
+        if self.pause_standby and play_state != STATE_PLAYING:
+            self.update_interval = None
+            await self.client.async_close()
+        self.async_update_listeners()
+        return self.product_info

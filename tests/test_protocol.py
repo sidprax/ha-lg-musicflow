@@ -26,6 +26,7 @@ protocol = importlib.import_module("custom_components.lg_musicflow.protocol")
 client_module = importlib.import_module("custom_components.lg_musicflow.client")
 
 LGMusicFlowClient = client_module.LGMusicFlowClient
+build_group_info_xml = client_module.build_group_info_xml
 decode_payload = protocol.decode_payload
 encode_frame = protocol.encode_frame
 
@@ -326,6 +327,103 @@ class PlaybackSequenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(received), 2)
         self.assertEqual(received[0], {"msg": "EQ_SETTING", "data": {"type": 0, "value": 13}})
         self.assertEqual(received[1], {"msg": "EQ_SETTING", "data": {"type": 4, "value": 1}})
+
+
+class GroupProtocolTests(unittest.IsolatedAsyncioTestCase):
+    """Verify native GROUP_SET XML construction and GROUP_SET/GROUP_DESTROY wire commands."""
+
+    def test_build_group_info_xml_single_and_multi_slave_with_escaping(self) -> None:
+        xml_single = build_group_info_xml(
+            "192.168.1.101",
+            "Living & Room",
+            "AA:BB:CC:DD:EE:FF",
+            [("192.168.1.102", "NP8540")],
+        )
+        self.assertEqual(
+            xml_single,
+            '<envelope><grnum>1</grnum><gr id="1">'
+            "<groupid>101</groupid><grcol>1</grcol>"
+            "<master><ipAddr>192.168.1.101</ipAddr>"
+            "<name>Living &amp; Room</name>"
+            "<device_id>MUSICFLOW/AA:BB:CC:DD:EE:FF</device_id></master>"
+            '<slave><num>1</num><item id="1">'
+            "<ipAddr>192.168.1.102</ipAddr><model>NP8540</model>"
+            "</item></slave>"
+            "<del><num>0</num></del>"
+            "</gr></envelope>",
+        )
+
+        xml_multi = build_group_info_xml(
+            "192.168.1.101",
+            "Room <Main>",
+            "AA:BB:CC:DD:EE:FF",
+            [("192.168.1.102", "NP8540"), ("192.168.1.103", "NP8740")],
+            deleted=["192.168.1.104"],
+            group_id="101",
+        )
+        self.assertIn("<name>Room &lt;Main&gt;</name>", xml_multi)
+        self.assertIn(
+            '<slave><num>2</num>'
+            '<item id="1"><ipAddr>192.168.1.102</ipAddr><model>NP8540</model></item>'
+            '<item id="2"><ipAddr>192.168.1.103</ipAddr><model>NP8740</model></item>'
+            "</slave>",
+            xml_multi,
+        )
+        self.assertIn(
+            '<del><num>1</num><item id="1"><ipAddr>192.168.1.104</ipAddr></item></del>',
+            xml_multi,
+        )
+
+    async def test_set_group_and_destroy_group_commands(self) -> None:
+        received: list[dict] = []
+
+        async def receive_request(reader: asyncio.StreamReader) -> dict[str, object]:
+            header = await reader.readexactly(5)
+            frame_type, size = struct.unpack(">BI", header)
+            return decode_payload(frame_type, await reader.readexactly(size))
+
+        async def respond(writer: asyncio.StreamWriter, message: dict[str, object]) -> None:
+            writer.write(encode_frame(message))
+            await writer.drain()
+
+        async def handle_client(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                while True:
+                    req = await receive_request(reader)
+                    received.append(req)
+                    await respond(writer, {"result": "OK", "msg": req.get("msg")})
+                    if len(received) >= 2:
+                        break
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        client = LGMusicFlowClient("127.0.0.1", port, timeout=1.0)
+        self.addAsyncCleanup(client.async_close)
+
+        grinfo = build_group_info_xml(
+            "127.0.0.1",
+            "Master",
+            "11:22:33:44:55:66",
+            [("127.0.0.2", "NP8540")],
+        )
+        await client.async_set_group(grinfo)
+        await client.async_destroy_group()
+
+        self.assertEqual(
+            received,
+            [
+                {"msg": "GROUP_SET", "data": {"grinfo": grinfo, "isAllWired": False}},
+                {"msg": "GROUP_DESTROY"},
+            ],
+        )
 
 
 if __name__ == "__main__":

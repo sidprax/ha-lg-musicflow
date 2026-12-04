@@ -15,6 +15,7 @@ Unlike standard DLNA (which often fails with `UPnPError 705: Access denied` on L
 ## Features
 
 - **Direct Audio Streaming (`play_media`)**: Streams audio URLs, internet radio, and TTS announcements directly to the speaker using LG's native playback protocol.
+- **Native Multi-Room Speaker Grouping**: Supports Home Assistant's native `media_player.join` / `media_player.unjoin` actions to synchronize playback across multiple LG Music Flow speakers.
 - **Full Playback Controls**: Play, Pause, Stop, Mute, Volume slider.
 - **Dynamic Source Selection**: Auto-discovers and exposes all supported physical and wireless inputs (`Wi-Fi`, `Optical / HDMI ARC`, `Bluetooth`, `LG TV`, `HDMI`, `Portable`, etc.) both as media player sources and as a discrete `select` entity on the device page.
 - **Equalizer & Sound Modes**: Auto-discovers supported sound presets (`Dolby Atmos`, `Bass Blast`, `Cinema`, `Music`, `Adaptive Sound Control`, `Standard`, etc.) exposed as a discrete `select` entity.
