@@ -26,6 +26,9 @@ _LOGGER = logging.getLogger(__name__)
 
 STREAM_PORT = 8192
 STREAM_TTL_SECONDS = 15 * 60
+FLOW_STREAM_TTL_SECONDS = 24 * 60 * 60
+# Synthetic length for a continuous Music Assistant flow (signed 32-bit maximum).
+FLOW_STREAM_BYTES = (1 << 31) - 1
 MAX_STREAM_BYTES = 256 * 1024 * 1024
 DOWNLOAD_TIMEOUT_SECONDS = 180
 REQUEST_HEADER_LIMIT = 32 * 1024
@@ -57,6 +60,8 @@ class PreparedStream:
     url: str
     path: Path | None
     upstream_url: str | None
+    probe_url: str | None
+    is_flow: bool
     content_type: str
     size: int
     allowed_host: str
@@ -118,7 +123,10 @@ class LGMusicFlowStreamManager:
         content_type_hint: str | None = None,
         duration: int = 0,
     ) -> PreparedStream:
-        """Prepare an upstream object for finite range serving."""
+        """Prepare an upstream object for speaker-compatible range serving."""
+        original_url = upstream_url
+        original_path = urlsplit(original_url).path
+        is_flow = "/flow/" in original_path and original_path.casefold().endswith(".mp3")
         upstream_url = finite_stream_url(upstream_url)
         _LOGGER.info(
             "Preparing LG Music Flow stream: url=%s content_type_hint=%s duration=%s",
@@ -132,6 +140,17 @@ class LGMusicFlowStreamManager:
         async with self._prepare_lock:
             await self._async_cleanup_expired()
             await self._async_release_for_host(allowed_host)
+            if is_flow:
+                # Probes use /single/; the actual playback request retains /flow/.
+                return await self._async_register_stream(
+                    allowed_host=allowed_host,
+                    content_type="audio/mpeg",
+                    size=FLOW_STREAM_BYTES,
+                    upstream_url=original_url,
+                    probe_url=upstream_url,
+                    is_flow=True,
+                    ttl=FLOW_STREAM_TTL_SECONDS,
+                )
             is_music_assistant_mp3 = (
                 ("/single/" in parsed.path or "/ugp/" in parsed.path)
                 and parsed.path.casefold().endswith(".mp3")
@@ -232,6 +251,9 @@ class LGMusicFlowStreamManager:
         size: int,
         path: Path | None = None,
         upstream_url: str | None = None,
+        probe_url: str | None = None,
+        is_flow: bool = False,
+        ttl: int = STREAM_TTL_SECONDS,
     ) -> PreparedStream:
         """Register a cached file or Music Assistant stream."""
         object_id = self._new_object_id()
@@ -245,10 +267,12 @@ class LGMusicFlowStreamManager:
             url=f"http://{local_address}:{self.port}{media_path}",
             path=path,
             upstream_url=upstream_url,
+            probe_url=probe_url,
+            is_flow=is_flow,
             content_type=content_type,
             size=size,
             allowed_host=allowed_host,
-            expires_at=time.monotonic() + STREAM_TTL_SECONDS,
+            expires_at=time.monotonic() + ttl,
         )
         self._entries[object_id] = prepared
         return prepared
@@ -486,11 +510,16 @@ class LGMusicFlowStreamManager:
                 writer.write(bytes(ID3V1_TAG_BYTES))
                 await writer.drain()
                 return
+            # Small startup range probes must not consume the queue-level flow.
+            upstream_url = entry.upstream_url
+            if entry.is_flow and entry.probe_url is not None and length <= 256 * 1024:
+                upstream_url = entry.probe_url
             await self._async_send_upstream_range(
                 writer,
-                entry.upstream_url,
+                upstream_url,
                 start,
                 length,
+                warn_if_short=not entry.is_flow,
             )
         else:
             raise LGMusicFlowStreamError("Prepared stream has no media source")
@@ -525,8 +554,10 @@ class LGMusicFlowStreamManager:
         upstream_url: str,
         start: int,
         length: int,
+        *,
+        warn_if_short: bool = True,
     ) -> None:
-        """Render one range from a finite Music Assistant single-item stream."""
+        """Render one range from a Music Assistant stream."""
         session = async_get_clientsession(self.hass)
         response = await session.get(
             upstream_url,
@@ -554,7 +585,7 @@ class LGMusicFlowStreamManager:
                 remaining -= len(chunk)
                 if remaining == 0:
                     break
-            if remaining:
+            if remaining and warn_if_short:
                 _LOGGER.warning(
                     "Music Assistant stream ended %s bytes before its estimated length",
                     remaining,
