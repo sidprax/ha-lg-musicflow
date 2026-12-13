@@ -293,6 +293,32 @@ class MediaPlayerStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coord.client.sound_mode_set, 13)
         self.assertTrue(coord.refreshed)
 
+    async def test_flow_stream_suppresses_duration_and_position_only_while_active(
+        self,
+    ) -> None:
+        coord = FakeCoordinator(
+            {
+                "play": {"playing": STATE_PLAYING, "duration": 9999, "position": 120},
+                "func": {"type": 0, "connect": 1},
+            }
+        )
+        entry = types.SimpleNamespace(data={"host": "10.0.2.154"})
+        player = LGMusicFlowMediaPlayer(coord, entry)
+        player._current_stream_is_flow = True
+
+        self.assertIsNone(player.media_duration)
+        self.assertIsNone(player.media_position)
+
+        coord.data["play"]["playing"] = -1
+        self.assertEqual(player.media_duration, 9999)
+        self.assertEqual(player.media_position, 120)
+
+        await player.async_select_source("Optical")
+        self.assertFalse(player._current_stream_is_flow)
+        coord.data["play"]["playing"] = STATE_PLAYING
+        self.assertEqual(player.media_duration, 9999)
+        self.assertEqual(player.media_position, 120)
+
 
 class MediaPlayerGroupingTests(unittest.IsolatedAsyncioTestCase):
     """Test native LG Music Flow multi-room speaker grouping."""

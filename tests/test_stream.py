@@ -164,21 +164,27 @@ class StreamServerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIsNone(prepared.path)
+        self.assertTrue(prepared.is_flow)
         self.assertEqual(
             prepared.upstream_url,
+            "http://127.0.0.1:8097/flow/session/queue/item/player.mp3",
+        )
+        self.assertEqual(
+            prepared.probe_url,
             "http://127.0.0.1:8097/single/session/queue/item/player.mp3",
         )
         self.assertEqual(prepared.content_type, "audio/mpeg")
-        self.assertEqual(prepared.size, 400_000)
+        self.assertEqual(prepared.size, stream_module.FLOW_STREAM_BYTES)
 
     async def test_music_assistant_flow_with_zero_duration_uses_fallback_size(self) -> None:
         prepared = await self.manager.async_prepare(
-            "http://127.0.0.1:8097/flow/session/ugp_tjjfpyas/item/player.mp3",
+            "http://127.0.0.1:8097/single/session/ugp_tjjfpyas/item/player.mp3",
             allowed_host="127.0.0.1",
             duration=0,
         )
 
         self.assertIsNone(prepared.path)
+        self.assertFalse(prepared.is_flow)
         self.assertEqual(
             prepared.upstream_url,
             "http://127.0.0.1:8097/single/session/ugp_tjjfpyas/item/player.mp3",
@@ -188,6 +194,64 @@ class StreamServerTests(unittest.IsolatedAsyncioTestCase):
             prepared.size,
             stream_module.DEFAULT_MA_STREAM_DURATION_SECONDS
             * stream_module.MP3_BYTES_PER_SECOND,
+        )
+
+    async def test_flow_probe_uses_probe_url_and_playback_uses_flow_url(self) -> None:
+        class FakeWriter:
+            def __init__(self) -> None:
+                self.body = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.body.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+        entry = PreparedStream(
+            object_id="987654321",
+            url="unused",
+            path=None,
+            upstream_url="http://unused/flow/item.mp3",
+            content_type="audio/mpeg",
+            size=stream_module.FLOW_STREAM_BYTES,
+            allowed_host="127.0.0.1",
+            expires_at=time.monotonic() + 60,
+            probe_url="http://unused/single/item.mp3",
+            is_flow=True,
+        )
+        writer = FakeWriter()
+        mock_send = AsyncMock()
+        self.manager._async_send_upstream_range = mock_send
+
+        await self.manager._async_send_file(
+            writer,
+            entry,
+            start=0,
+            end=65535,
+            partial=True,
+        )
+        mock_send.assert_awaited_once_with(
+            writer,
+            "http://unused/single/item.mp3",
+            0,
+            65536,
+            warn_if_short=False,
+        )
+
+        mock_send.reset_mock()
+        await self.manager._async_send_file(
+            writer,
+            entry,
+            start=0,
+            end=524287,
+            partial=True,
+        )
+        mock_send.assert_awaited_once_with(
+            writer,
+            "http://unused/flow/item.mp3",
+            0,
+            524288,
+            warn_if_short=False,
         )
 
     async def test_music_assistant_ugp_registers_as_finite_mp3(self) -> None:
