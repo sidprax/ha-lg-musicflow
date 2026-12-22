@@ -147,16 +147,22 @@ class FakeClient:
 
     instances: list[FakeClient] = []
     raise_on_product_info: Exception | None = None
+    raise_on_share_home_info: Exception | None = None
+    product_info_sequence: list[dict] = []
 
     def __init__(self, host: str, port: int) -> None:
         self.host = host
         self.port = port
         self.closed = False
+        self.speaker_add_calls: list[tuple[str, int]] = []
+        self.share_home_calls: list[tuple[str, str]] = []
         FakeClient.instances.append(self)
 
     async def async_get_product_info(self) -> dict:
         if FakeClient.raise_on_product_info is not None:
             raise FakeClient.raise_on_product_info
+        if FakeClient.product_info_sequence:
+            return FakeClient.product_info_sequence.pop(0)
         return {
             "modelname": "SJ9",
             "info": {
@@ -168,8 +174,13 @@ class FakeClient:
     async def async_set_name(self, name: str) -> None:
         return None
 
+    async def async_speaker_add_set(self, name: str, icon: int = 0) -> None:
+        self.speaker_add_calls.append((name, icon))
+
     async def async_share_home_info(self, ssid: str, pwd: str) -> None:
-        return None
+        self.share_home_calls.append((ssid, pwd))
+        if FakeClient.raise_on_share_home_info is not None:
+            raise FakeClient.raise_on_share_home_info
 
     async def async_close(self) -> None:
         self.closed = True
@@ -181,6 +192,8 @@ class ConfigFlowAbortTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         FakeClient.instances.clear()
         FakeClient.raise_on_product_info = None
+        FakeClient.raise_on_share_home_info = None
+        FakeClient.product_info_sequence = []
         self._orig_client = config_flow_module.LGMusicFlowClient
         config_flow_module.LGMusicFlowClient = FakeClient
         self.addCleanup(
@@ -251,6 +264,117 @@ class ConfigFlowAbortTests(unittest.IsolatedAsyncioTestCase):
         result = await options_flow.async_step_init({"scan_interval": 15, "pause_standby_polling": True})
         self.assertEqual(result["type"], "create_entry")
         self.assertEqual(result["data"], {"scan_interval": 15, "pause_standby_polling": True})
+
+    async def test_connect_falls_back_to_wiredmac(self) -> None:
+        FakeClient.product_info_sequence = [
+            {
+                "modelname": "NP8340",
+                "reg": True,
+                "info": {
+                    "wirelessmac": "",
+                    "btmac": "",
+                    "wiredmac": "C8:02:10:11:22:33",
+                    "name": "Office",
+                },
+            }
+        ]
+        flow = LGMusicFlowConfigFlow()
+        flow._already_configured = False
+        result = await flow.async_step_connect({"host": "10.0.2.80", "port": 9741})
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(flow._unique_id, "C8:02:10:11:22:33")
+        self.assertEqual(FakeClient.instances[0].speaker_add_calls, [])
+
+    async def test_connect_and_ssdp_register_unregistered_speaker(self) -> None:
+        FakeClient.product_info_sequence = [
+            {
+                "modelname": "NP8340",
+                "reg": False,
+                "info": {
+                    "wirelessmac": "08:EF:3B:00:00:01",
+                    "name": "Office",
+                },
+            },
+            {
+                "modelname": "NP8340",
+                "reg": True,
+                "info": {
+                    "wirelessmac": "C8:02:10:00:00:01",
+                    "name": "Office",
+                },
+            },
+        ]
+        flow = LGMusicFlowConfigFlow()
+        flow._already_configured = False
+        result = await flow.async_step_connect({"host": "10.0.2.81", "port": 9741})
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(FakeClient.instances[0].speaker_add_calls, [("Office", 0)])
+        self.assertEqual(flow._unique_id, "C8:02:10:00:00:01")
+
+        FakeClient.instances.clear()
+        FakeClient.product_info_sequence = [
+            {
+                "modelname": "NP8340",
+                "reg": False,
+                "info": {
+                    "wirelessmac": "08:EF:3B:00:00:02",
+                    "name": "Kitchen",
+                },
+            },
+            {
+                "modelname": "NP8340",
+                "reg": True,
+                "info": {
+                    "wirelessmac": "C8:02:10:00:00:02",
+                    "name": "Kitchen",
+                },
+            },
+        ]
+        ssdp_flow = LGMusicFlowConfigFlow()
+        ssdp_flow._already_configured = False
+        ssdp_flow.context = {}
+        ssdp_result = await ssdp_flow.async_step_ssdp(
+            SsdpServiceInfo("http://10.0.2.82:1818/description.xml")
+        )
+        self.assertEqual(ssdp_result["type"], "form")
+        self.assertEqual(FakeClient.instances[0].speaker_add_calls, [("Kitchen", 0)])
+        self.assertEqual(ssdp_flow._unique_id, "C8:02:10:00:00:02")
+
+    async def test_wizard_ethernet_reports_provision_failed_on_share_home_error(
+        self,
+    ) -> None:
+        FakeClient.raise_on_share_home_info = config_flow_module.LGMusicFlowError(
+            "rejected"
+        )
+        flow = LGMusicFlowConfigFlow()
+        flow._already_configured = False
+        result = await flow.async_step_wizard_ethernet(
+            {
+                "speaker_host": "10.0.2.83",
+                "wifi_ssid": "MyWiFi",
+                "wifi_password": "secret",
+                "speaker_name": "Office",
+            }
+        )
+        self.assertEqual(result["type"], "form")
+        self.assertEqual(result["errors"], {"base": "provision_failed"})
+        self.assertTrue(FakeClient.instances[0].closed)
+
+    async def test_wizard_ethernet_sends_spk_add_set_on_success(self) -> None:
+        flow = LGMusicFlowConfigFlow()
+        flow._already_configured = False
+        result = await flow.async_step_wizard_ethernet(
+            {
+                "speaker_host": "10.0.2.84",
+                "wifi_ssid": "MyWiFi",
+                "wifi_password": "secret",
+                "speaker_name": "Office",
+            }
+        )
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(FakeClient.instances[0].share_home_calls, [("MyWiFi", "secret")])
+        self.assertEqual(FakeClient.instances[0].speaker_add_calls, [("Office", 0)])
+
 
 if __name__ == "__main__":
     unittest.main()

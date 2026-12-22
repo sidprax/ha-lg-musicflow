@@ -35,6 +35,10 @@ REQUEST_HEADER_LIMIT = 32 * 1024
 MP3_BYTES_PER_SECOND = 320_000 // 8
 DEFAULT_MA_STREAM_DURATION_SECONDS = 30 * 60
 ID3V1_TAG_BYTES = 128
+# Live sources (no Content-Length): bytes cached at prepare time to answer the
+# speaker's small startup probes without reopening the live upstream.
+LIVE_PREFIX_BYTES = 64 * 1024
+LIVE_PREFIX_TIMEOUT_SECONDS = 8
 _MEDIA_PATH = re.compile(r"^/audio-item-([0-9a-f-]{36})-(\d+)$", re.IGNORECASE)
 
 
@@ -66,6 +70,8 @@ class PreparedStream:
     expires_at: float
     probe_url: str | None = None
     is_flow: bool = False
+    is_live: bool = False
+    live_prefix: bytes = b""
 
 
 class LGMusicFlowStreamManager:
@@ -168,6 +174,7 @@ class LGMusicFlowStreamManager:
             path: Path | None = None
             response: aiohttp.ClientResponse | None = None
             file_handle = None
+            abandon_response = False
             try:
                 session = async_get_clientsession(self.hass)
                 response = await session.get(
@@ -189,12 +196,66 @@ class LGMusicFlowStreamManager:
                         f"Media exceeds the {MAX_STREAM_BYTES // (1024 * 1024)} MiB limit"
                     )
 
+                prefix = b""
+                if advertised_size is None:
+                    # No Content-Length: probably a live source that never ends
+                    # (internet radio, Music Assistant plugin sources such as
+                    # Spotify Connect). Read a short prefix; if the body is still
+                    # going, pass it through live instead of caching it whole.
+                    ended = False
+                    try:
+                        async with asyncio.timeout(LIVE_PREFIX_TIMEOUT_SECONDS):
+                            while len(prefix) < LIVE_PREFIX_BYTES:
+                                chunk = await response.content.readany()
+                                if not chunk:
+                                    ended = True
+                                    break
+                                prefix += chunk
+                    except asyncio.TimeoutError:
+                        pass
+                    if not ended:
+                        if not prefix:
+                            raise LGMusicFlowStreamError(
+                                "Live media returned no audio"
+                            )
+                        live_type = (
+                            response.headers.get("Content-Type", "")
+                            .split(";", 1)[0]
+                            .strip()
+                            or content_type_hint
+                            or mimetypes.guess_type(parsed.path)[0]
+                            or "audio/mpeg"
+                        )
+                        prepared = await self._async_register_stream(
+                            allowed_host=allowed_host,
+                            content_type=live_type,
+                            size=FLOW_STREAM_BYTES,
+                            upstream_url=upstream_url,
+                            is_flow=True,
+                            is_live=True,
+                            live_prefix=prefix[:LIVE_PREFIX_BYTES],
+                            ttl=FLOW_STREAM_TTL_SECONDS,
+                        )
+                        abandon_response = True
+                        _LOGGER.info(
+                            "Prepared live LG Music Flow object %s for %s "
+                            "(type=%s prefix=%s bytes url=%s)",
+                            prepared.object_id,
+                            allowed_host,
+                            live_type,
+                            len(prepared.live_prefix),
+                            upstream_url,
+                        )
+                        return prepared
+
                 suffix = Path(parsed.path).suffix or ".bin"
                 path, file_handle = await asyncio.to_thread(
                     self._create_temp_file,
                     suffix,
                 )
-                size = 0
+                size = len(prefix)
+                if prefix:
+                    await asyncio.to_thread(file_handle.write, prefix)
                 async for chunk in response.content.iter_chunked(128 * 1024):
                     size += len(chunk)
                     if size > MAX_STREAM_BYTES:
@@ -235,7 +296,10 @@ class LGMusicFlowStreamManager:
                 ) from err
             finally:
                 if response is not None:
-                    response.release()
+                    if abandon_response:
+                        response.close()
+                    else:
+                        response.release()
                 if file_handle is not None:
                     await asyncio.to_thread(file_handle.close)
                 if path is not None and not any(
@@ -253,6 +317,8 @@ class LGMusicFlowStreamManager:
         upstream_url: str | None = None,
         probe_url: str | None = None,
         is_flow: bool = False,
+        is_live: bool = False,
+        live_prefix: bytes = b"",
         ttl: int = STREAM_TTL_SECONDS,
     ) -> PreparedStream:
         """Register a cached file or Music Assistant stream."""
@@ -269,6 +335,8 @@ class LGMusicFlowStreamManager:
             upstream_url=upstream_url,
             probe_url=probe_url,
             is_flow=is_flow,
+            is_live=is_live,
+            live_prefix=live_prefix,
             content_type=content_type,
             size=size,
             allowed_host=allowed_host,
@@ -399,6 +467,12 @@ class LGMusicFlowStreamManager:
                     )
                     break
 
+                _LOGGER.debug(
+                    "LG stream request from %s: %s range=%s",
+                    peer_host,
+                    method,
+                    headers.get("range"),
+                )
                 entry = self._entry_for_request(target, peer_host)
                 if entry is None:
                     await self._async_write_error(writer, 404, "Not Found")
@@ -509,6 +583,22 @@ class LGMusicFlowStreamManager:
                 # live stream has no seekable tail, so report that no tag is present.
                 writer.write(bytes(ID3V1_TAG_BYTES))
                 await writer.drain()
+                return
+            if entry.is_live:
+                if start + length <= len(entry.live_prefix):
+                    # Startup probe: answer from the cached prefix.
+                    writer.write(entry.live_prefix[start : start + length])
+                    await writer.drain()
+                    return
+                # A live source has no byte positions: always send what is
+                # playing now, whatever offset the speaker asked for.
+                await self._async_send_upstream_range(
+                    writer,
+                    entry.upstream_url,
+                    0,
+                    length,
+                    warn_if_short=False,
+                )
                 return
             # Small startup range probes must not consume the queue-level flow.
             upstream_url = entry.upstream_url

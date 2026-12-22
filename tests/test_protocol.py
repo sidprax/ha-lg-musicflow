@@ -425,6 +425,41 @@ class GroupProtocolTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_speaker_add_set_command(self) -> None:
+        received: list[dict] = []
+
+        async def receive_request(reader: asyncio.StreamReader) -> dict[str, object]:
+            header = await reader.readexactly(5)
+            frame_type, size = struct.unpack(">BI", header)
+            return decode_payload(frame_type, await reader.readexactly(size))
+
+        async def handle_client(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                req = await receive_request(reader)
+                received.append(req)
+                writer.write(encode_frame({"result": "OK", "msg": req.get("msg")}))
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        client = LGMusicFlowClient("127.0.0.1", port, timeout=1.0)
+        self.addAsyncCleanup(client.async_close)
+
+        await client.async_speaker_add_set("Office")
+
+        self.assertEqual(
+            received,
+            [{"msg": "SPK_ADD_SET", "data": {"name": "Office", "icon": 0}}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

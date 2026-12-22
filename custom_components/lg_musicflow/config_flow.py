@@ -21,6 +21,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    resolve_speaker_mac,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -55,6 +56,41 @@ class LGMusicFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             menu_options=["connect", "wizard_menu"],
         )
 
+    async def _async_ensure_registered(
+        self,
+        client: LGMusicFlowClient,
+        prod: dict[str, Any],
+        fallback_name: str,
+    ) -> dict[str, Any]:
+        """Complete SPK_ADD_SET if speaker reports unregistered (reg=False)."""
+        if prod.get("reg") is not False:
+            return prod
+        info = prod.get("info", {})
+        name = info.get("name") or prod.get("petname") or fallback_name
+        _LOGGER.info(
+            "Speaker at %s reports reg=False; sending SPK_ADD_SET (%s)",
+            client.host,
+            name,
+        )
+        try:
+            await client.async_speaker_add_set(name)
+        except LGMusicFlowError as err:
+            _LOGGER.warning(
+                "SPK_ADD_SET failed for unregistered speaker at %s: %s",
+                client.host,
+                err,
+            )
+            return prod
+        try:
+            return await client.async_get_product_info()
+        except LGMusicFlowError as err:
+            _LOGGER.debug(
+                "Could not re-fetch PRODUCT_INFO after SPK_ADD_SET on %s: %s",
+                client.host,
+                err,
+            )
+            return prod
+
     async def async_step_connect(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -68,14 +104,23 @@ class LGMusicFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             try:
                 prod = await client.async_get_product_info()
-            except LGMusicFlowError:
+                prod = await self._async_ensure_registered(
+                    client, prod, f"LG Speaker ({host})"
+                )
+            except LGMusicFlowError as err:
+                _LOGGER.warning(
+                    "Could not connect to LG Music Flow speaker at %s:%s: %s",
+                    host,
+                    port,
+                    err,
+                )
                 errors["base"] = "cannot_connect"
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected error connecting to LG Music Flow device")
                 errors["base"] = "unknown"
             else:
                 info = prod.get("info", {})
-                mac = info.get("wirelessmac") or info.get("btmac") or host
+                mac = resolve_speaker_mac(info, host)
                 name = info.get("name") or prod.get("petname") or f"LG Speaker ({host})"
 
                 await self.async_set_unique_id(mac)
@@ -125,40 +170,80 @@ class LGMusicFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             client = LGMusicFlowClient(host, DEFAULT_PORT)
             try:
-                if spk_name:
-                    await client.async_set_name(spk_name)
-                await client.async_share_home_info(ssid, pwd)
-
-                # Try to fetch device info and add directly to HA
                 try:
                     prod = await client.async_get_product_info()
-                except Exception:  # noqa: BLE001
-                    return self.async_abort(reason="provision_success")
+                except LGMusicFlowError as err:
+                    _LOGGER.warning(
+                        "Could not reach speaker at %s for Ethernet provisioning: %s",
+                        host,
+                        err,
+                    )
+                    errors["base"] = "cannot_connect_speaker"
+                else:
+                    try:
+                        await client.async_share_home_info(ssid, pwd)
+                    except LGMusicFlowError as err:
+                        _LOGGER.warning(
+                            "Speaker at %s rejected SHARE_HOME_INFO: %s",
+                            host,
+                            err,
+                        )
+                        errors["base"] = "provision_failed"
+                    else:
+                        info = prod.get("info", {})
+                        effective_name = (
+                            spk_name
+                            or info.get("name")
+                            or prod.get("petname")
+                            or f"LG Speaker ({host})"
+                        )
+                        try:
+                            await client.async_speaker_add_set(effective_name)
+                        except LGMusicFlowError as err:
+                            _LOGGER.debug(
+                                "SPK_ADD_SET failed during Ethernet provisioning on %s: %s",
+                                host,
+                                err,
+                            )
+                        if spk_name:
+                            try:
+                                await client.async_set_name(spk_name)
+                            except LGMusicFlowError as err:
+                                _LOGGER.debug(
+                                    "SPK_INFO_MODIFY failed during Ethernet provisioning on %s: %s",
+                                    host,
+                                    err,
+                                )
 
-            except LGMusicFlowError:
-                errors["base"] = "cannot_connect_speaker"
-            except Exception:  # pylint: disable=broad-except
+                        # Try to fetch updated device info and add directly to HA
+                        try:
+                            prod = await client.async_get_product_info()
+                        except Exception:  # noqa: BLE001
+                            return self.async_abort(reason="provision_success")
+
+                        info = prod.get("info", {})
+                        mac = resolve_speaker_mac(info, host)
+                        name = (
+                            spk_name
+                            or info.get("name")
+                            or prod.get("petname")
+                            or f"LG Speaker ({host})"
+                        )
+                        await self.async_set_unique_id(mac)
+                        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+                        return self.async_create_entry(
+                            title=name,
+                            data={
+                                CONF_HOST: host,
+                                CONF_PORT: DEFAULT_PORT,
+                                CONF_NAME: name,
+                            },
+                        )
+            except Exception as err:  # pylint: disable=broad-except
+                if err.__class__.__name__ == "AbortFlow":
+                    raise
                 _LOGGER.exception("Error provisioning LG speaker Wi-Fi")
                 errors["base"] = "unknown"
-            else:
-                info = prod.get("info", {})
-                mac = info.get("wirelessmac") or info.get("btmac") or host
-                name = (
-                    spk_name
-                    or info.get("name")
-                    or prod.get("petname")
-                    or f"LG Speaker ({host})"
-                )
-                await self.async_set_unique_id(mac)
-                self._abort_if_unique_id_configured(updates={CONF_HOST: host})
-                return self.async_create_entry(
-                    title=name,
-                    data={
-                        CONF_HOST: host,
-                        CONF_PORT: DEFAULT_PORT,
-                        CONF_NAME: name,
-                    },
-                )
             finally:
                 await client.async_close()
 
@@ -195,13 +280,16 @@ class LGMusicFlowConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         client = LGMusicFlowClient(host, DEFAULT_PORT)
         try:
             prod = await client.async_get_product_info()
+            prod = await self._async_ensure_registered(
+                client, prod, f"LG Speaker ({host})"
+            )
         except Exception:  # noqa: BLE001
             return self.async_abort(reason="cannot_connect")
         finally:
             await client.async_close()
 
         info = prod.get("info", {})
-        mac = info.get("wirelessmac") or info.get("btmac") or host
+        mac = resolve_speaker_mac(info, host)
         self._discovered_name = (
             info.get("name") or prod.get("petname") or f"LG Speaker ({host})"
         )

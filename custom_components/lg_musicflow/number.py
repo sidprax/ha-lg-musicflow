@@ -9,7 +9,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, resolve_speaker_mac
 from .coordinator import LGMusicFlowCoordinator
 
 
@@ -41,7 +41,7 @@ class LGMusicFlowWooferNumber(CoordinatorEntity[LGMusicFlowCoordinator], NumberE
         super().__init__(coordinator)
         self._entry = entry
         info = coordinator.product_info.get("info", {})
-        self._mac = info.get("wirelessmac") or info.get("btmac") or entry.data["host"]
+        self._mac = resolve_speaker_mac(info, entry.data["host"])
         self._model = coordinator.product_info.get("modelname", "Music Flow")
         self._attr_unique_id = f"{self._mac}_subwoofer_level"
 

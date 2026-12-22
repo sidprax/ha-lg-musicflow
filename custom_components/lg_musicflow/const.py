@@ -1,5 +1,9 @@
 """Constants for the LG MusicFlow (Legacy) integration."""
 
+from __future__ import annotations
+
+from typing import Any
+
 DOMAIN = "lg_musicflow"
 DEFAULT_PORT = 9741
 DATA_STREAM_MANAGER = "_stream_manager"
@@ -76,3 +80,12 @@ STATE_PAUSED = 1
 STATE_STOPPED = 2
 STATE_IDLE = 3
 STATE_BUFFERING = 4
+
+
+def resolve_speaker_mac(info: dict[str, Any], fallback: str) -> str:
+    """Resolve a stable speaker MAC address from PRODUCT_INFO info dict."""
+    for key in ("wirelessmac", "btmac", "wiredmac"):
+        value = info.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback

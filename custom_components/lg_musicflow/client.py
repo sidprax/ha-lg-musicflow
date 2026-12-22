@@ -346,6 +346,15 @@ class LGMusicFlowClient:
         """Set / rename the speaker petname."""
         return await self.async_send_command("SPK_INFO_MODIFY", {"name": name})
 
+    async def async_speaker_add_set(
+        self, name: str, icon: int = 0
+    ) -> dict[str, Any]:
+        """Complete speaker registration on home LAN via SPK_ADD_SET."""
+        return await self.async_send_command(
+            "SPK_ADD_SET",
+            {"name": name, "icon": icon},
+        )
+
     async def async_share_home_info(
         self,
         ssid: str,

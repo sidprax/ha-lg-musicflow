@@ -38,6 +38,7 @@ from .const import (
     STATE_BUFFERING,
     STATE_PAUSED,
     STATE_PLAYING,
+    resolve_speaker_mac,
 )
 from .coordinator import LGMusicFlowCoordinator
 from .stream import LGMusicFlowStreamError, LGMusicFlowStreamManager
@@ -75,7 +76,7 @@ class LGMusicFlowMediaPlayer(
         self._current_stream_is_flow = False
 
         info = coordinator.product_info.get("info", {})
-        self._mac = info.get("wirelessmac") or info.get("btmac") or entry.data["host"]
+        self._mac = resolve_speaker_mac(info, entry.data["host"])
         self._model = coordinator.product_info.get("modelname", "Music Flow")
         self._sw_version = info.get("bever")
         self._attr_unique_id = f"{self._mac}_media_player"

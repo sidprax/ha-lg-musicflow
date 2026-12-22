@@ -14,7 +14,7 @@ Unlike standard DLNA (which often fails with `UPnPError 705: Access denied` on L
 
 ## Features
 
-- **Direct Audio Streaming (`play_media`)**: Streams audio URLs, internet radio, and TTS announcements directly to the speaker using LG's native playback protocol.
+- **Direct Audio Streaming (`play_media`)**: Streams audio URLs, live endless streams (internet radio, Music Assistant Spotify Connect), and TTS announcements directly to the speaker using LG's native playback protocol.
 - **Native Multi-Room Speaker Grouping**: Supports Home Assistant's native `media_player.join` / `media_player.unjoin` actions to synchronize playback across multiple LG Music Flow speakers.
 - **Full Playback Controls**: Play, Pause, Stop, Mute, Volume slider.
 - **Dynamic Source Selection**: Auto-discovers and exposes all supported physical and wireless inputs (`Wi-Fi`, `Optical / HDMI ARC`, `Bluetooth`, `LG TV`, `HDMI`, `Portable`, etc.) both as media player sources and as a discrete `select` entity on the device page.
@@ -73,10 +73,14 @@ Click **Configure** on the integration card under **Settings > Devices & Service
 ### Speaker Reset & Wi-Fi Provisioning
 
 If your speaker was factory reset or lost its Wi-Fi connection, select **Speaker not found / Reset & Wi-Fi Setup Wizard** during setup:
-- **Option 1 (Ethernet - Recommended)**: Plug the speaker into your router/switch with an Ethernet cable temporarily. Home Assistant will push your 2.4GHz Wi-Fi credentials directly, after which you can unplug the cable.
-- **Option 2 (Wi-Fi Hotspot via PC)**: Put the speaker into setup mode (press & hold the Wi-Fi/Add button for 5–10s until the LED flashes). Connect your computer to `MusicFlow_Setup_xxxx` and run:
+- **Option 1 (Ethernet - Recommended)**: Plug the speaker into your router/switch with an Ethernet cable temporarily. Home Assistant will push your 2.4GHz Wi-Fi credentials and complete registration (`SPK_ADD_SET`), after which you can unplug the cable.
+- **Option 2 (Wi-Fi Hotspot via PC)**: Put the speaker into setup mode (press & hold the Wi-Fi/Add button for 5–10s until the LED flashes; on **H3 / NP8340**, unplug Ethernet first and short-press **Wi-Fi Setup** until the LED alternates white/red). Connect your computer to `MusicFlow_Setup_xxxx` and run:
   ```bash
   node tools/setup_soundbar_wifi.js
+  ```
+  After sending Wi-Fi credentials, the script prompts you to reconnect to your home network and sends `SPK_ADD_SET` to the speaker's LAN IP so credentials persist across reboots (required on models like H3/NP8340, which otherwise drop off Wi-Fi after ~90–120 seconds). You can also run that step standalone later with:
+  ```bash
+  node tools/setup_soundbar_wifi.js --finish <SPEAKER_LAN_IP> "Speaker Name"
   ```
 
 ---

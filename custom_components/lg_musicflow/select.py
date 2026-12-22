@@ -15,6 +15,7 @@ from .const import (
     EQUALIZER_REVERSE_MAP,
     FUNCTION_MAP,
     FUNCTION_REVERSE_MAP,
+    resolve_speaker_mac,
 )
 from .coordinator import LGMusicFlowCoordinator
 
@@ -42,7 +43,7 @@ class LGMusicFlowBaseSelect(CoordinatorEntity[LGMusicFlowCoordinator], SelectEnt
         super().__init__(coordinator)
         self._entry = entry
         info = coordinator.product_info.get("info", {})
-        self._mac = info.get("wirelessmac") or info.get("btmac") or entry.data["host"]
+        self._mac = resolve_speaker_mac(info, entry.data["host"])
         self._model = coordinator.product_info.get("modelname", "Music Flow")
 
     @property

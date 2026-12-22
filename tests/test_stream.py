@@ -399,6 +399,171 @@ class StreamServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared.size, 11)
         self.assertEqual(prepared.content_type, "audio/mpeg")
 
+    async def test_prepare_registers_live_stream_without_content_length(self) -> None:
+        """Endless upstream with no Content-Length registers as live with cached prefix."""
+        chunk_size = 40 * 1024
+        first_chunk = b"A" * chunk_size
+        second_chunk = b"B" * chunk_size
+        response_closed = False
+        response_released = False
+
+        class FakeContent:
+            def __init__(self) -> None:
+                self._chunks = [first_chunk, second_chunk]
+
+            async def readany(self) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class FakeResponse:
+            status = 200
+            content_length = None
+            headers = {"Content-Type": "audio/mpeg; charset=utf-8"}
+            content = FakeContent()
+
+            def close(self) -> None:
+                nonlocal response_closed
+                response_closed = True
+
+            def release(self) -> None:
+                nonlocal response_released
+                response_released = True
+
+        class FakeSession:
+            async def get(self, url, **kwargs):
+                del url, kwargs
+                return FakeResponse()
+
+        original_get_session = stream_module.async_get_clientsession
+        stream_module.async_get_clientsession = lambda hass: FakeSession()
+        self.addCleanup(
+            setattr,
+            stream_module,
+            "async_get_clientsession",
+            original_get_session,
+        )
+
+        prepared = await self.manager.async_prepare(
+            "http://127.0.0.1:8097/source/spotify/player/item.mp3",
+            allowed_host="127.0.0.1",
+        )
+        self.assertTrue(prepared.is_live)
+        self.assertTrue(prepared.is_flow)
+        self.assertEqual(prepared.size, stream_module.FLOW_STREAM_BYTES)
+        self.assertEqual(prepared.content_type, "audio/mpeg")
+        self.assertEqual(len(prepared.live_prefix), stream_module.LIVE_PREFIX_BYTES)
+        self.assertTrue(response_closed)
+        self.assertFalse(response_released)
+
+    async def test_prepare_chunked_finite_stream_falls_back_to_disk_cache(self) -> None:
+        """Small chunked response ending within prefix takes disk-cache path."""
+
+        class FakeContent:
+            def __init__(self) -> None:
+                self._sent = False
+
+            async def readany(self) -> bytes:
+                if not self._sent:
+                    self._sent = True
+                    return b"0123456789abcdef"
+                return b""
+
+            async def iter_chunked(self, chunk_size):
+                del chunk_size
+                if False:
+                    yield b""
+
+        class FakeResponse:
+            status = 200
+            content_length = None
+            headers = {"Content-Type": "audio/mpeg"}
+            content = FakeContent()
+
+            def release(self) -> None:
+                return None
+
+        class FakeSession:
+            async def get(self, url, **kwargs):
+                del url, kwargs
+                return FakeResponse()
+
+        original_get_session = stream_module.async_get_clientsession
+        stream_module.async_get_clientsession = lambda hass: FakeSession()
+        self.addCleanup(
+            setattr,
+            stream_module,
+            "async_get_clientsession",
+            original_get_session,
+        )
+
+        prepared = await self.manager.async_prepare(
+            "http://127.0.0.1:8123/local/chunked.mp3",
+            allowed_host="127.0.0.1",
+        )
+        self.assertFalse(prepared.is_live)
+        self.assertIsNotNone(prepared.path)
+        self.assertEqual(prepared.path.read_bytes(), b"0123456789abcdef")
+        self.assertEqual(prepared.size, 16)
+
+    async def test_live_stream_probe_uses_prefix_and_playback_starts_at_zero(
+        self,
+    ) -> None:
+        """Live stream serves startup probes from live_prefix and streams live from offset 0."""
+
+        class FakeWriter:
+            def __init__(self) -> None:
+                self.body = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.body.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+        prefix = b"P" * 1024
+        entry = PreparedStream(
+            object_id="987654321",
+            url="unused",
+            path=None,
+            upstream_url="http://unused/source/spotify/live.mp3",
+            content_type="audio/mpeg",
+            size=stream_module.FLOW_STREAM_BYTES,
+            allowed_host="127.0.0.1",
+            expires_at=time.monotonic() + 60,
+            is_flow=True,
+            is_live=True,
+            live_prefix=prefix,
+        )
+        writer = FakeWriter()
+        mock_send = AsyncMock()
+        self.manager._async_send_upstream_range = mock_send
+
+        await self.manager._async_send_file(
+            writer,
+            entry,
+            start=0,
+            end=511,
+            partial=True,
+        )
+        _, body = bytes(writer.body).split(b"\r\n\r\n", 1)
+        self.assertEqual(body, prefix[:512])
+        mock_send.assert_not_awaited()
+
+        writer.body.clear()
+        await self.manager._async_send_file(
+            writer,
+            entry,
+            start=44,
+            end=4095,
+            partial=True,
+        )
+        mock_send.assert_awaited_once_with(
+            writer,
+            "http://unused/source/spotify/live.mp3",
+            0,
+            4052,
+            warn_if_short=False,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
