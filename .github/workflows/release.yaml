@@ -1,0 +1,26 @@
+name: Release LG MusicFlow ZIP Asset
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release_zip:
+    name: Build and upload lg_musicflow.zip
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Build lg_musicflow.zip
+        run: git archive --format=zip --output="$GITHUB_WORKSPACE/lg_musicflow.zip" HEAD:custom_components/lg_musicflow
+
+      - name: Upload lg_musicflow.zip to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "$GITHUB_WORKSPACE/lg_musicflow.zip" --clobber
